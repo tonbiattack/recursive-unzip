@@ -45,8 +45,11 @@ $licenseFile = Join-Path $repoRoot "LICENSE"
 $readmeFile = Join-Path $repoRoot "README.md"
 $englishReadmeFile = Join-Path $repoRoot "README.en.md"
 $changelogFile = Join-Path $repoRoot "CHANGELOG.md"
+$contributingFile = Join-Path $repoRoot "CONTRIBUTING.md"
+$securityFile = Join-Path $repoRoot "SECURITY.md"
+$demoGif = Join-Path $repoRoot "docs\demo.gif"
 
-foreach ($file in @($resolvedExecutable, $installScript, $uninstallScript, $licenseFile, $readmeFile, $changelogFile)) {
+foreach ($file in @($resolvedExecutable, $installScript, $uninstallScript, $licenseFile, $readmeFile, $changelogFile, $contributingFile, $securityFile, $demoGif)) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
         throw "配布に必要なファイルが見つかりません: $file"
     }
@@ -60,6 +63,7 @@ $checksumPath = Join-Path $outputDirectoryPath ($zipName + ".sha256")
 
 $stagingRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("recursive-unzip-package-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path (Join-Path $stagingRoot "scripts") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $stagingRoot "docs") -Force | Out-Null
 try {
     Copy-Item -LiteralPath $resolvedExecutable -Destination (Join-Path $stagingRoot "recursive-unzip.exe") -Force
     Copy-Item -LiteralPath $installScript -Destination (Join-Path $stagingRoot "scripts\Install-ExplorerMenu.ps1") -Force
@@ -67,12 +71,18 @@ try {
     Copy-Item -LiteralPath $licenseFile -Destination (Join-Path $stagingRoot "LICENSE") -Force
     Copy-Item -LiteralPath $readmeFile -Destination (Join-Path $stagingRoot "README.md") -Force
     Copy-Item -LiteralPath $changelogFile -Destination (Join-Path $stagingRoot "CHANGELOG.md") -Force
+    Copy-Item -LiteralPath $contributingFile -Destination (Join-Path $stagingRoot "CONTRIBUTING.md") -Force
+    Copy-Item -LiteralPath $securityFile -Destination (Join-Path $stagingRoot "SECURITY.md") -Force
+    Copy-Item -LiteralPath $demoGif -Destination (Join-Path $stagingRoot "docs\demo.gif") -Force
     $packageItems = @(
         (Join-Path $stagingRoot "scripts"),
+        (Join-Path $stagingRoot "docs"),
         (Join-Path $stagingRoot "recursive-unzip.exe"),
         (Join-Path $stagingRoot "LICENSE"),
         (Join-Path $stagingRoot "README.md"),
-        (Join-Path $stagingRoot "CHANGELOG.md")
+        (Join-Path $stagingRoot "CHANGELOG.md"),
+        (Join-Path $stagingRoot "CONTRIBUTING.md"),
+        (Join-Path $stagingRoot "SECURITY.md")
     )
     if (Test-Path -LiteralPath $englishReadmeFile -PathType Leaf) {
         $englishReadmeTarget = Join-Path $stagingRoot "README.en.md"
@@ -102,7 +112,10 @@ try {
             "scripts/Uninstall-ExplorerMenu.ps1",
             "LICENSE",
             "README.md",
-            "CHANGELOG.md"
+            "CHANGELOG.md",
+            "CONTRIBUTING.md",
+            "SECURITY.md",
+            "docs/demo.gif"
         )
         foreach ($entry in $requiredEntries) {
             if ($entries -notcontains $entry) {

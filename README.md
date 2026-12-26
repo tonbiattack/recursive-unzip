@@ -3,14 +3,69 @@
 [![CI](https://github.com/tonbiattack/recursive-unzip/actions/workflows/ci.yml/badge.svg)](https://github.com/tonbiattack/recursive-unzip/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**recursive-unzip** は、Windows 11 のExplorerで選択したZIPファイルを展開し、展開後に見つかった内部ZIPもなくなるまで再帰的に展開する、外部依存のないGo製CLIツールです。元のZIPファイルは既定では削除しません。
+[English](README.en.md)
+
+**recursive-unzip** は、Windows 11 の Explorer で選択した ZIP ファイルを展開し、展開後に見つかった内部 ZIP もなくなるまで再帰的に展開する、外部依存のない Go 製 CLI ツールです。元の ZIP ファイルは既定では削除しません。
+
+![Explorer で demo.zip を選択し、右クリックメニューの「ZIPを再帰展開」を実行すると、demo/sub/inner まで展開されるデモ](docs/demo.gif)
+
+*実際の Windows 11 Explorer で撮影した操作デモです。`demo.zip` を右クリックして **ZIPを再帰展開** を実行すると、内部の `sub.zip` と `inner.zip` も展開され、内部 ZIP は削除されます。*
+
+## 最短導入（Go不要）
+
+1. [GitHub Releases](https://github.com/tonbiattack/recursive-unzip/releases) から `recursive-unzip-windows-x64.zip` と `recursive-unzip-windows-x64.zip.sha256` をダウンロードします。
+2. PowerShell で2つの SHA-256 ハッシュが一致することを確認し、ZIP を展開します。
+
+   ```powershell
+   Get-FileHash .\recursive-unzip-windows-x64.zip -Algorithm SHA256
+   Get-Content .\recursive-unzip-windows-x64.zip.sha256
+   Expand-Archive .\recursive-unzip-windows-x64.zip -DestinationPath .\recursive-unzip
+   cd .\recursive-unzip
+   ```
+
+3. Explorer の右クリックメニューに登録します。
+
+   ```powershell
+   Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; .\scripts\Install-ExplorerMenu.ps1
+   ```
+
+4. ZIP を右クリックし、**ZIPを再帰展開** を実行します。
+
+配布 ZIP は `v*` タグのリリースで生成されます。配布 ZIP がまだ添付されていない旧リリースを利用する場合は、[ソースからビルドする場合](#ソースからビルドする場合) の手順を使ってください。管理者権限は不要です。詳細は [配布パッケージ](#配布パッケージ) と [Explorer右クリックメニューへの登録](#explorer右クリックメニューへの登録) を参照してください。
+
+## 展開前後の例
+
+### 展開前
+
+```text
+demo.zip
+├─ readme.txt
+├─ sub.zip
+│  ├─ sub.txt
+│  └─ inner.zip
+│     └─ inner.txt
+```
+
+### Explorer メニューで「ZIPを再帰展開」を実行した後
+
+```text
+demo.zip          ← 最上位 ZIP は残る
+demo/
+├─ readme.txt
+└─ sub/
+   ├─ sub.txt
+   └─ inner/
+      └─ inner.txt
+```
+
+内部の `sub.zip` と `inner.zip` は展開成功後に削除されます。最上位の `demo.zip` は残ります。
 
 > **設計方針:** ZIPを選択して右クリックし、`ZIPを再帰展開` を実行するだけで、ネストされたZIPを意識せず展開を完了できます。ZIP以外の選択項目は無視します。
 
 |項目|内容|
 |---|---|
 |対象環境|Windows 11（x86-64）|
-|配布形式|単一の `recursive-unzip.exe`|
+|配布形式|単一の `recursive-unzip.exe`（配布ZIPには登録・解除スクリプトとドキュメントも同梱）|
 |主な入力|1個以上の `.zip` ファイルパス|
 |標準の出力先|各ZIPと同じフォルダ内の、拡張子を除いたフォルダ|
 |既定の競合動作|既存フォルダに上書き展開|
@@ -85,7 +140,7 @@ ZIPの中に含まれる内部ZIP（子ZIP）も、親の展開結果の一部�
 
 Windows x86-64向けの配布ZIPは、タグ（例: `v0.1.0`）を基点にGitHub Actionsのリリースワークフローが生成します。リリースを作成するには、CI（`go test ./... -count=1`とWindowsビルド）とPowerShellスクリプトのテストが通るタグをリポジトリへpushし、Actionsの `Release` ワークフローが完了してからGitHub Releasesの添付ファイルを確認してください。ワークフローは `go test ./... -count=1`、PowerShellスクリプトテスト、Windows向けビルドを通過した成果物だけをアップロードし、配布ZIPとSHA-256チェックサム（`recursive-unzip-windows-x64.zip.sha256`）を添付します。
 
-リリースZIPには、`recursive-unzip.exe`、`scripts\Install-ExplorerMenu.ps1`、`scripts\Uninstall-ExplorerMenu.ps1`、`README.md`、`CHANGELOG.md`、`LICENSE` が含まれます。GoやGitをインストールしていないWindows環境でも、ZIPを展開してPowerShellから登録・解除スクリプトを実行できます。管理者権限は不要です。
+リリースZIPには、`recursive-unzip.exe`、`scripts\Install-ExplorerMenu.ps1`、`scripts\Uninstall-ExplorerMenu.ps1`、`README.md`、`README.en.md`、`CHANGELOG.md`、`CONTRIBUTING.md`、`SECURITY.md`、`docs\demo.gif`、`LICENSE` が含まれます。GoやGitをインストールしていないWindows環境でも、ZIPを展開してPowerShellから登録・解除スクリプトを実行できます。管理者権限は不要です。配布ZIPの生成スクリプトは `scripts/Build-ReleasePackage.ps1` です。
 
 ## Explorer右クリックメニューへの登録
 

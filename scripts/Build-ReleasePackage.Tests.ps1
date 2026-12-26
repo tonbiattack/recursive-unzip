@@ -27,9 +27,17 @@ Describe "Build-ReleasePackage" {
             "scripts/Uninstall-ExplorerMenu.ps1",
             "LICENSE",
             "README.md",
-            "CHANGELOG.md"
+            "CHANGELOG.md",
+            "CONTRIBUTING.md",
+            "SECURITY.md",
+            "docs/demo.gif"
         )) {
             $entries | Should -Contain $entry
+        }
+
+        $repoRoot = Split-Path -Parent $PSScriptRoot
+        if (Test-Path -LiteralPath (Join-Path $repoRoot "README.en.md") -PathType Leaf) {
+            $entries | Should -Contain "README.en.md"
         }
 
         $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
