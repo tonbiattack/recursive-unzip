@@ -53,7 +53,7 @@ type Result struct {
 	Destination string
 	// ExtractedZIPs は最上位ZIPを含め、実際に展開できたZIPの数である。
 	ExtractedZIPs int
-	// ExtractedFiles は展開先に残る通常ファイルの数であり、ZIP自体は数えない。
+	// ExtractedFiles は今回の展開で生成・上書きした通常ファイルの数であり、ZIP自体は数えない。
 	ExtractedFiles int
 	// Skipped は既存フォルダのスキップ設定により展開を行わなかったことを示す。
 	Skipped bool
@@ -138,7 +138,8 @@ func processArchive(archivePath string, options Options) (Result, error) {
 		return result, nil
 	}
 
-	if err := extractOne(archivePath, destination, options); err != nil {
+	outputs, err := extractOne(archivePath, destination, options)
+	if err != nil {
 		return Result{}, err
 	}
 	// 最上位ZIP自身も展開したZIPとして集計する。
@@ -152,13 +153,13 @@ func processArchive(archivePath string, options Options) (Result, error) {
 		options.Logger.Printf("[DELETE] %s", archivePath)
 	}
 
-	// 展開で新しく現れるZIPを見逃さないよう、反復探索で内部ZIPを処理する。
-	// 最終探索では同時に通常ファイル数を数え、完了後のフル走査を重ねない。
-	files, err := walkAndExtractNested(destination, &result, options)
-	if err != nil {
+	// 今回の展開で生成・上書きされたZIPだけをキューで再帰処理する。
+	// 展開先に以前からある無関係なZIPは、対象にも削除対象にもしない。
+	producedFiles := recordProducedFiles(make(map[string]struct{}), outputs)
+	if err := processGeneratedZIPs(outputs, &result, options, producedFiles); err != nil {
 		return Result{}, err
 	}
-	result.ExtractedFiles = files
+	result.ExtractedFiles = countProducedRegularFiles(producedFiles)
 	options.Logger.Printf("[DONE] %s", archivePath)
 	return result, nil
 }
@@ -204,101 +205,100 @@ func destinationFor(archivePath string, policy ExistingDirPolicy) (string, bool,
 	return candidate, false, nil
 }
 
-// walkAndExtractNested は、展開先に現れた未処理のZIPがなくなるまで探索と展開を繰り返す。
-// 収束した最終周回の通常ファイル数を返し、展開後の再走査を省略する。
-func walkAndExtractNested(root string, result *Result, options Options) (int, error) {
-	// 同じ内部ZIPを次の探索周回で再び展開しないため、絶対パスで記録する。
-	processed := make(map[string]struct{})
+// processGeneratedZIPs は、今回の展開で生成・上書きされたZIPだけをキューで再帰処理する。
+// 待機中の同じパス（Windowsでは大文字小文字を同一視）は1件にまとめ、処理済みのパスが
+// 後続の展開で再び上書きされた場合は改めて処理する。
+func processGeneratedZIPs(initialOutputs []string, result *Result, options Options, producedFiles map[string]struct{}) error {
+	queue := make([]string, 0)
+	pending := make(map[string]struct{})
 	var extractionErrors []error
 
-	for {
-		archives, regularFiles, err := findNestedZIPs(root)
-		if err != nil {
-			return 0, err
-		}
-		processedInPass := 0
-
-		for _, archivePath := range archives {
-			key, err := filepath.Abs(archivePath)
-			if err != nil {
-				return 0, err
-			}
-			if _, alreadyProcessed := processed[key]; alreadyProcessed {
+	enqueue := func(outputs []string) {
+		for _, output := range outputs {
+			if !isZIPPath(output) {
 				continue
 			}
-			processed[key] = struct{}{}
-			processedInPass++
-
-			// 内部ZIPは親の展開結果の一部なので、常に既定の上書き展開とする。
-			destination, _, err := destinationFor(archivePath, Overwrite)
-			if err != nil {
-				extractionErrors = append(extractionErrors, fmt.Errorf("内部ZIP %s の展開先を作成できません: %w", archivePath, err))
+			key := pathKey(output)
+			if _, alreadyPending := pending[key]; alreadyPending {
 				continue
 			}
-			if err := extractOne(archivePath, destination, options); err != nil {
-				extractionErrors = append(extractionErrors, fmt.Errorf("内部ZIP %s の展開に失敗しました: %w", archivePath, err))
-				continue
-			}
-			result.ExtractedZIPs++
-			if options.DeleteZIP || options.DeleteNestedZIPs {
-				// 内部ZIPは、展開成功後にだけ削除する。DeleteNestedZIPs時も最上位ZIPは残る。
-				if err := os.Remove(archivePath); err != nil {
-					extractionErrors = append(extractionErrors, fmt.Errorf("内部ZIP %s の削除に失敗しました: %w", archivePath, err))
-					continue
-				}
-				options.Logger.Printf("[DELETE] %s", archivePath)
-			}
-		}
-
-		// 新規ZIPを1件も処理しなかった時点で、再帰探索は収束したと判断する。
-		// この周回の数え上げは展開完了後のツリーをそのまま反映している。
-		if processedInPass == 0 {
-			if len(extractionErrors) > 0 {
-				// すべての内部ZIPを試行した後に、複数の失敗原因をまとめて最上位へ返す。
-				return 0, fmt.Errorf("内部ZIPの処理中に%d件のエラー: %w", len(extractionErrors), errors.Join(extractionErrors...))
-			}
-			return regularFiles, nil
+			pending[key] = struct{}{}
+			queue = append(queue, output)
 		}
 	}
+	enqueue(initialOutputs)
+
+	for len(queue) > 0 {
+		archivePath := queue[0]
+		queue = queue[1:]
+		delete(pending, pathKey(archivePath))
+
+		// 内部ZIPは親の展開結果の一部なので、常に既定の上書き展開とする。
+		destination, _, err := destinationFor(archivePath, Overwrite)
+		if err != nil {
+			extractionErrors = append(extractionErrors, fmt.Errorf("内部ZIP %s の展開先を作成できません: %w", archivePath, err))
+			continue
+		}
+		outputs, err := extractOne(archivePath, destination, options)
+		if err != nil {
+			extractionErrors = append(extractionErrors, fmt.Errorf("内部ZIP %s の展開に失敗しました: %w", archivePath, err))
+			continue
+		}
+		result.ExtractedZIPs++
+		recordProducedFiles(producedFiles, outputs)
+		if options.DeleteZIP || options.DeleteNestedZIPs {
+			// 内部ZIPは、展開成功後にだけ削除する。DeleteNestedZIPs時も最上位ZIPは残る。
+			if err := os.Remove(archivePath); err != nil {
+				extractionErrors = append(extractionErrors, fmt.Errorf("内部ZIP %s の削除に失敗しました: %w", archivePath, err))
+				continue
+			}
+			options.Logger.Printf("[DELETE] %s", archivePath)
+		}
+		enqueue(outputs)
+	}
+	if len(extractionErrors) > 0 {
+		// すべての内部ZIPを試行した後に、複数の失敗原因をまとめて最上位へ返す。
+		return fmt.Errorf("内部ZIPの処理中に%d件のエラー: %w", len(extractionErrors), errors.Join(extractionErrors...))
+	}
+	return nil
 }
 
-// findNestedZIPs は、現在の展開先ツリーから通常ファイルとして存在するZIPと、それ以外の通常ファイル数を1回の走査で得る。
-func findNestedZIPs(root string) ([]string, int, error) {
-	archives := []string{}
-	regularFiles := 0
-	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+// recordProducedFiles は、今回の展開で生成・上書きされた通常ファイルを重複なく記録する。
+func recordProducedFiles(produced map[string]struct{}, outputs []string) map[string]struct{} {
+	for _, output := range outputs {
+		produced[pathKey(output)] = struct{}{}
+	}
+	return produced
+}
+
+// countProducedRegularFiles は、今回の展開で生成・上書きされた通常ファイルのうち、ZIP以外を数える。
+func countProducedRegularFiles(produced map[string]struct{}) int {
+	count := 0
+	for path := range produced {
+		if !isZIPPath(path) {
+			count++
 		}
-		if !entry.IsDir() {
-			if isZIPPath(path) {
-				archives = append(archives, path)
-			} else {
-				regularFiles++
-			}
-		}
-		return nil
-	})
-	return archives, regularFiles, err
+	}
+	return count
 }
 
 // extractOne は1個のZIPを展開先へ安全に展開する。
 // 小さいファイルが多いZIPではファイルI/Oがネックになるため、安全性を保ったまま
 // ディレクトリ検査をディレクトリ単位でキャッシュし、ファイルごとのLstatを省略する。
 // さらに大きなZIPではファイル単位で並列展開して、ストレージの待ち時間を重ねる。
-func extractOne(archivePath, destination string, options Options) error {
+func extractOne(archivePath, destination string, options Options) ([]string, error) {
 	reader, err := zip.OpenReader(archivePath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer reader.Close()
 
 	if err := os.MkdirAll(destination, 0o755); err != nil {
-		return err
+		return nil, err
 	}
 	// 展開先自体が既存のシンボリックリンクでないことを最初に確認する。
 	if err := ensureSafeDirectory(destination, destination); err != nil {
-		return fmt.Errorf("安全でない展開先フォルダ: %w", err)
+		return nil, fmt.Errorf("安全でない展開先フォルダ: %w", err)
 	}
 	options.Logger.Printf("[EXTRACT] %s -> %s", filepath.Base(archivePath), destination)
 
@@ -306,10 +306,13 @@ func extractOne(archivePath, destination string, options Options) error {
 	// 危険なZIPを途中で停止させる振る舞いを維持する。
 	plan, err := planExtraction(destination, reader.File)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	return runExtractionPlan(plan, options, extractionWorkers(plan.fileCount, plan.totalCompressedSize))
+	if err := runExtractionPlan(plan, options, extractionWorkers(plan.fileCount, plan.totalCompressedSize)); err != nil {
+		return nil, err
+	}
+	return plan.outputPaths(), nil
 }
 
 // extractionWorkers は、並列展開するワーカー数を返す。
@@ -400,6 +403,18 @@ func pathKey(path string) string {
 		return strings.ToLower(path)
 	}
 	return path
+}
+
+// outputPaths は、展開計画に含まれる通常ファイルの最終的な出力先を重複なく返す。
+// グループはアーカイブ順を保っているため、後から生成されたZIPの処理順も安定する。
+func (p *extractionPlan) outputPaths() []string {
+	outputs := make([]string, 0, len(p.groups))
+	for _, group := range p.groups {
+		if len(group.entries) > 0 {
+			outputs = append(outputs, group.entries[0].outputPath)
+		}
+	}
+	return outputs
 }
 
 // addDirectory は書き込むディレクトリを重複なく登録する。
