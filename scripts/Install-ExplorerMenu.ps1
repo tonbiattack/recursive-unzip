@@ -6,7 +6,7 @@
   HKCU:\Software\Classes 配下だけを変更するため、管理者権限は不要であり、
   マシン全体の関連付けも変更しません。選択したZIPのパスを recursive-unzip.exe
   へ渡します。MultiSelectModel=Player は、Shellが対応する範囲で複数選択を
-  1回の起動として扱うための設定です。
+  扱うための設定です。
 #>
 [CmdletBinding()]
 param(
@@ -49,13 +49,14 @@ Set-ItemProperty -Path $verbKey -Name "Icon" -Value ('"{0}",0' -f $resolvedExecu
 Set-ItemProperty -Path $verbKey -Name "MultiSelectModel" -Value "Player"
 Set-ItemProperty -Path $verbKey -Name "Position" -Value "Top"
 
-# MultiSelectModel=Player により、複数選択は1回のプロセス起動でまとめて渡される。
+# Explorerは複数選択時に項目ごとにプロセスを起動する。実行ファイル側が
+# 同時に起動されたプロセスを1つへ集約し、コンソールも1つにまとめる。
 # --no-open を付け、展開に成功してもExplorerのウィンドウを追加で開かない。
-# %* でExplorerの複数選択をすべて渡し、Playerと組み合わせて1回だけ起動する。
+# %1 で各項目のパスを渡し、%*と同様に引用符付きの%1も対象にする。
 # 実行ファイルは引用符で囲み、空白を含む配置先でも正しく起動できるようにする。
 # Explorerからは、内部ZIPだけを削除し、利用者が選んだ最上位ZIPは残す。
 New-Item -Path $commandKey -Force | Out-Null
-$command = '"{0}" --delete-nested-zip --no-open %*' -f $resolvedExecutable
+$command = '"{0}" --delete-nested-zip --no-open "%1"' -f $resolvedExecutable
 Set-Item -Path $commandKey -Value $command
 
 # 登録結果を表示し、利用者が設定した実行コマンドを確認できるようにする。

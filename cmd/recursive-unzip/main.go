@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/tonbiattack/recursive-unzip/internal/aggregate"
 	"github.com/tonbiattack/recursive-unzip/internal/unzip"
 )
 
@@ -61,6 +62,18 @@ func main() {
 	if countZIPPaths(paths) == 0 {
 		fmt.Println("ZIPファイルが選択されていません。")
 		os.Exit(1)
+	}
+
+	// Explorerで複数ZIPを選んだ場合、Shellは項目ごとに別プロセスを起動する。
+	// 同じ起動条件のインスタンスを1つのコンソールへ集約し、リーダー以外は終了する。
+	scope := "delzip=" + fmt.Sprint(*deleteZIP) +
+		";nested=" + fmt.Sprint(*deleteNestedZIP) +
+		";policy=" + fmt.Sprint(policy) +
+		";verbose=" + fmt.Sprint(*verbose) +
+		";noopen=" + fmt.Sprint(*noOpen)
+	paths, isLeader := aggregate.Gather(scope, paths)
+	if !isLeader {
+		return
 	}
 
 	// プレフィックスや時刻を付けず、中核処理が定義する [START] 等の形式をそのまま表示する。
