@@ -81,9 +81,43 @@ PowerShellまたはコマンドプロンプトから、ZIPのフルパスまた�
 
 ZIPの中に含まれる内部ZIP（子ZIP）も、親の展開結果の一部として常に同じ上書き方式で展開します。したがって、`--skip-existing` と `--rename-existing` は最初に指定したZIPの展開先だけに適用され、内部ZIPの展開先には適用されません。内部ZIP・ファイルの収集と削除は今回の展開で生成・上書きされたものだけが対象です。展開先に以前から存在する無関係なZIPは再帰展開されず、`--delete-nested-zip`でも削除されません。
 
+## 配布パッケージ
+
+Windows x86-64向けの配布ZIPは、タグ（例: `v0.1.0`）を基点にGitHub Actionsのリリースワークフローが生成します。リリースを作成するには、CI（`go test ./... -count=1`とWindowsビルド）とPowerShellスクリプトのテストが通るタグをリポジトリへpushし、Actionsの `Release` ワークフローが完了してからGitHub Releasesの添付ファイルを確認してください。ワークフローは `go test ./... -count=1`、PowerShellスクリプトテスト、Windows向けビルドを通過した成果物だけをアップロードし、配布ZIPとSHA-256チェックサム（`recursive-unzip-windows-x64.zip.sha256`）を添付します。
+
+リリースZIPには、`recursive-unzip.exe`、`scripts\Install-ExplorerMenu.ps1`、`scripts\Uninstall-ExplorerMenu.ps1`、`README.md`、`CHANGELOG.md`、`LICENSE` が含まれます。GoやGitをインストールしていないWindows環境でも、ZIPを展開してPowerShellから登録・解除スクリプトを実行できます。管理者権限は不要です。
+
 ## Explorer右クリックメニューへの登録
 
 Windows Shellでは、ファイル種別の `shell` 配下に静的なverbとcommandを登録することで、Explorerの右クリックメニューへコマンドを追加できます。[1] 本プロジェクトでは、管理者権限を要求せず現在のユーザーに限定するため、`HKCU\Software\Classes` に登録します。
+
+### GitHub Releasesから導入する場合（Go不要）
+
+1. GitHub Releasesから `recursive-unzip-windows-x64.zip` と `recursive-unzip-windows-x64.zip.sha256` をダウンロードします。
+2. PowerShellで必ずチェックサムを確認します。ハッシュが一致しない場合は導入せず、ダウンロードからやり直してください。
+
+```powershell
+Get-FileHash .\recursive-unzip-windows-x64.zip -Algorithm SHA256
+Get-Content .\recursive-unzip-windows-x64.zip.sha256
+```
+
+3. ZIPを任意のフォルダへ展開し、展開したフォルダで次を実行します。`Install-ExplorerMenu.ps1` は同じフォルダの親にある `recursive-unzip.exe` を自動検出します。
+
+```powershell
+Expand-Archive .\recursive-unzip-windows-x64.zip -DestinationPath .\recursive-unzip
+cd .\recursive-unzip
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; .\scripts\Install-ExplorerMenu.ps1
+```
+
+4. ExplorerでZIPを右クリックし、登録された **ZIPを再帰展開** を実行します。解除する場合は、同じフォルダで `.\scripts\Uninstall-ExplorerMenu.ps1` を実行します。
+
+```powershell
+.\scripts\Uninstall-ExplorerMenu.ps1
+```
+
+配布物に含まれるスクリプトは空白付き・日本語を含む配置パスでも登録できます。登録コマンドは実行ファイルを引用符で囲み、`%1` で選択した各項目のパスを渡します。
+
+### ソースからビルドする場合
 
 まず、プロジェクトルートでWindows向け実行ファイルをビルドします。
 
