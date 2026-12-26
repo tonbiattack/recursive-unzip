@@ -3,6 +3,7 @@ package unzip
 import (
 	"archive/zip"
 	"bytes"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -388,4 +389,54 @@ func TestRenameExistingDestination(t *testing.T) {
 		t.Fatalf("batch=%+v, want renamed destination", batch)
 	}
 	assertFileContent(t, filepath.Join(dir, "copy (2)", "new.txt"), "new")
+}
+
+// 多数のファイルを持つZIPを並列展開しても、全ファイルが正しく書き出されることを確認する。
+func TestProcessFilesExtractsManyFilesInParallel(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "many.zip")
+	const fileCount = 200
+	entries := make([]zipEntry, 0, fileCount)
+	for i := 0; i < fileCount; i++ {
+		entries = append(entries, zipEntry{
+			name: fmt.Sprintf("dir%02d/file%03d.txt", i%10, i),
+			data: []byte(fmt.Sprintf("content-%03d", i)),
+		})
+	}
+	writeZIP(t, archive, entries)
+
+	batch := ProcessFiles([]string{archive}, testOptions())
+	if batch.Success != 1 || batch.Failed != 0 || batch.Results[0].ExtractedFiles != fileCount {
+		t.Fatalf("batch=%+v, want %d extracted files", batch, fileCount)
+	}
+	for i := 0; i < fileCount; i++ {
+		path := filepath.Join(dir, "many", fmt.Sprintf("dir%02d", i%10), fmt.Sprintf("file%03d.txt", i))
+		assertFileContent(t, path, fmt.Sprintf("content-%03d", i))
+	}
+}
+
+// 同名エントリが重複するZIPでも、アーカイブ順の最後の内容が残ることを確認する。
+func TestProcessFilesKeepsLastDuplicateEntry(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "duplicate.zip")
+	writeZIP(t, archive, []zipEntry{
+		{"dup.txt", []byte("first")},
+		{"dup.txt", []byte("second")},
+	})
+
+	batch := ProcessFiles([]string{archive}, testOptions())
+	if batch.Success != 1 || batch.Results[0].ExtractedFiles != 1 {
+		t.Fatalf("batch=%+v, want one final file", batch)
+	}
+	assertFileContent(t, filepath.Join(dir, "duplicate", "dup.txt"), "second")
+}
+
+// ファイル数やデータ量が少ないZIPでは、並列化せず順次展開にすることを確認する。
+func TestExtractionWorkersGateBySize(t *testing.T) {
+	if got := extractionWorkers(31, 1024*1024); got != 1 {
+		t.Fatalf("workers(31 files)=%d, want 1", got)
+	}
+	if got := extractionWorkers(100, 1024); got != 1 {
+		t.Fatalf("workers(100 files, 1KiB)=%d, want 1", got)
+	}
 }
