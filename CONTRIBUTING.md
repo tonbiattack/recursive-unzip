@@ -16,6 +16,8 @@ go build -trimpath -ldflags="-s -w" -o .\recursive-unzip.exe .\cmd\recursive-unz
 
 `recursive-unzip.exe` はGit管理対象外です。Explorerメニューを確認する場合は、ビルド後に `scripts\Install-ExplorerMenu.ps1` を実行し、テスト用ZIPで最上位ZIPが残り、展開済みの内部ZIPだけが削除されることを確認してください。
 
+PowerShellスクリプトのテストにはPesterを使います。配布ZIPの作成は `.\scripts\Build-ReleasePackage.ps1` を実行します。タグ（`v*`）をpushすると、`Release` ワークフローがGoテスト、PowerShellスクリプトテスト、Windowsビルドを通過した場合だけGitHub Releasesへ配布ZIPとチェックサムを添付します。
+
 ## Pull Request
 
 - 目的と利用者に見える動作の変更を説明してください。
