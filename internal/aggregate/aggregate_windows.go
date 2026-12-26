@@ -24,7 +24,7 @@ const (
 	wmTimer              = 0x0113
 	wmDestroy            = 0x0002
 	timerID              = 1
-	quietPeriodMs        = 400
+	quietPeriodMs        = 150
 	maxWaitMs            = 3000
 	copyDataMagic        = 0x52555A31
 	errorAlready         = syscall.Errno(183)

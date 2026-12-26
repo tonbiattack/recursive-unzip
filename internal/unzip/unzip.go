@@ -9,8 +9,15 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
+
+// maxExtractionWorkers は、1個のZIP内でファイルを並列展開するワーカー数の上限である。
+// ディスクやネットワークドライブでは同時実行を増やしすぎると遅くなるため、上限を設ける。
+const maxExtractionWorkers = 8
 
 // ExistingDirPolicy は、展開先フォルダが既に存在する場合の扱いを表す。
 type ExistingDirPolicy string
@@ -146,10 +153,8 @@ func processArchive(archivePath string, options Options) (Result, error) {
 	}
 
 	// 展開で新しく現れるZIPを見逃さないよう、反復探索で内部ZIPを処理する。
-	if err := walkAndExtractNested(destination, &result, options); err != nil {
-		return Result{}, err
-	}
-	files, err := countRegularFiles(destination)
+	// 最終探索では同時に通常ファイル数を数え、完了後のフル走査を重ねない。
+	files, err := walkAndExtractNested(destination, &result, options)
 	if err != nil {
 		return Result{}, err
 	}
@@ -200,22 +205,23 @@ func destinationFor(archivePath string, policy ExistingDirPolicy) (string, bool,
 }
 
 // walkAndExtractNested は、展開先に現れた未処理のZIPがなくなるまで探索と展開を繰り返す。
-func walkAndExtractNested(root string, result *Result, options Options) error {
+// 収束した最終周回の通常ファイル数を返し、展開後の再走査を省略する。
+func walkAndExtractNested(root string, result *Result, options Options) (int, error) {
 	// 同じ内部ZIPを次の探索周回で再び展開しないため、絶対パスで記録する。
 	processed := make(map[string]struct{})
 	var extractionErrors []error
 
 	for {
-		archives, err := findNestedZIPs(root)
+		archives, regularFiles, err := findNestedZIPs(root)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		processedInPass := 0
 
 		for _, archivePath := range archives {
 			key, err := filepath.Abs(archivePath)
 			if err != nil {
-				return err
+				return 0, err
 			}
 			if _, alreadyProcessed := processed[key]; alreadyProcessed {
 				continue
@@ -245,33 +251,41 @@ func walkAndExtractNested(root string, result *Result, options Options) error {
 		}
 
 		// 新規ZIPを1件も処理しなかった時点で、再帰探索は収束したと判断する。
+		// この周回の数え上げは展開完了後のツリーをそのまま反映している。
 		if processedInPass == 0 {
-			break
+			if len(extractionErrors) > 0 {
+				// すべての内部ZIPを試行した後に、複数の失敗原因をまとめて最上位へ返す。
+				return 0, fmt.Errorf("内部ZIPの処理中に%d件のエラー: %w", len(extractionErrors), errors.Join(extractionErrors...))
+			}
+			return regularFiles, nil
 		}
 	}
-	if len(extractionErrors) > 0 {
-		// すべての内部ZIPを試行した後に、複数の失敗原因をまとめて最上位へ返す。
-		return fmt.Errorf("内部ZIPの処理中に%d件のエラー: %w", len(extractionErrors), errors.Join(extractionErrors...))
-	}
-	return nil
 }
 
-// findNestedZIPs は、現在の展開先ツリーから通常ファイルとして存在するZIPだけを列挙する。
-func findNestedZIPs(root string) ([]string, error) {
+// findNestedZIPs は、現在の展開先ツリーから通常ファイルとして存在するZIPと、それ以外の通常ファイル数を1回の走査で得る。
+func findNestedZIPs(root string) ([]string, int, error) {
 	archives := []string{}
+	regularFiles := 0
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if !entry.IsDir() && isZIPPath(path) {
-			archives = append(archives, path)
+		if !entry.IsDir() {
+			if isZIPPath(path) {
+				archives = append(archives, path)
+			} else {
+				regularFiles++
+			}
 		}
 		return nil
 	})
-	return archives, err
+	return archives, regularFiles, err
 }
 
-// extractOne は1個のZIPを展開先へストリームコピーし、各エントリの安全性を確認する。
+// extractOne は1個のZIPを展開先へ安全に展開する。
+// 小さいファイルが多いZIPではファイルI/Oがネックになるため、安全性を保ったまま
+// ディレクトリ検査をディレクトリ単位でキャッシュし、ファイルごとのLstatを省略する。
+// さらに大きなZIPではファイル単位で並列展開して、ストレージの待ち時間を重ねる。
 func extractOne(archivePath, destination string, options Options) error {
 	reader, err := zip.OpenReader(archivePath)
 	if err != nil {
@@ -288,45 +302,201 @@ func extractOne(archivePath, destination string, options Options) error {
 	}
 	options.Logger.Printf("[EXTRACT] %s -> %s", filepath.Base(archivePath), destination)
 
-	for _, file := range reader.File {
+	// まず全エントリの安全性を検査する。展開を始める前にリンクや不正経路を弾くことで、
+	// 危険なZIPを途中で停止させる振る舞いを維持する。
+	plan, err := planExtraction(destination, reader.File)
+	if err != nil {
+		return err
+	}
+
+	return runExtractionPlan(plan, options, extractionWorkers(plan.fileCount, plan.totalCompressedSize))
+}
+
+// extractionWorkers は、並列展開するワーカー数を返す。
+// ファイル数や圧縮データ量が少ないZIPでは並列化の固定費が上回るため、1に限定する。
+// 書き込み先が独立し、十分な処理量があるときだけ並列化する。
+func extractionWorkers(fileCount int, totalCompressedBytes uint64) int {
+	if fileCount < 32 || totalCompressedBytes < 256*1024 {
+		return 1
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 2 {
+		return 1
+	}
+	if workers > maxExtractionWorkers {
+		workers = maxExtractionWorkers
+	}
+	return workers
+}
+
+// plannedFile は、安全性を検査済みの通常ファイルエントリを表す。
+type plannedFile struct {
+	// file は読み出すZIPエントリである。
+	file *zip.File
+	// outputPath は、展開先内であることを確認済みの書き込み先である。
+	outputPath string
+}
+
+// extractionPlan は、ZIP内のディレクトリと通常ファイルを検査した結果を表す。
+type extractionPlan struct {
+	root                string
+	directories         []string
+	groups              []plannedFileGroup
+	fileCount           int
+	totalCompressedSize uint64
+}
+
+// plannedFileGroup は同じ出力先へ書くエントリをアーカイブ順でまとめたものである。
+// ZIPに同名エントリが重複する場合も、従来どおり順に処理して最後の内容を残す。
+type plannedFileGroup struct {
+	entries []plannedFile
+}
+
+// planExtraction は全エントリの安全性を先に検査し、展開計画を作る。
+func planExtraction(destination string, files []*zip.File) (extractionPlan, error) {
+	plan := extractionPlan{root: destination}
+	seenDirectories := make(map[string]struct{})
+	groupIndex := make(map[string]int)
+	for _, file := range files {
 		// ZIP内のリンクは、展開後に外部のパスを指し得るため作成しない。
 		if file.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("シンボリックリンクのZIPエントリは許可されません: %q", file.Name)
+			return extractionPlan{}, fmt.Errorf("シンボリックリンクのZIPエントリは許可されません: %q", file.Name)
 		}
 		outputPath, err := secureOutputPath(destination, file.Name)
 		if err != nil {
-			return fmt.Errorf("危険なZIPエントリを拒否しました %q: %w", file.Name, err)
+			return extractionPlan{}, fmt.Errorf("危険なZIPエントリを拒否しました %q: %w", file.Name, err)
 		}
 
 		if file.FileInfo().IsDir() {
-			// ディレクトリエントリも、途中にリンクがないことを確認してから作成する。
-			if err := ensureSafeDirectory(destination, outputPath); err != nil {
-				return err
-			}
+			plan.addDirectory(outputPath, seenDirectories)
 			continue
 		}
-
-		// 親ディレクトリを安全に用意し、既存ファイルがリンクなら上書きを拒否する。
-		if err := ensureSafeDirectory(destination, filepath.Dir(outputPath)); err != nil {
-			return err
-		}
+		parent := filepath.Dir(outputPath)
+		plan.addDirectory(parent, seenDirectories)
+		// 既存の出力先がシンボリックリンクなら、そのリンク先へ上書きしない。
 		if info, err := os.Lstat(outputPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("シンボリックリンクへの上書きは許可されません: %s", outputPath)
+			return extractionPlan{}, fmt.Errorf("シンボリックリンクへの上書きは許可されません: %s", outputPath)
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			return extractionPlan{}, err
 		}
-		if err := extractFile(file, outputPath); err != nil {
-			return fmt.Errorf("%s: %w", file.Name, err)
+		item := plannedFile{file: file, outputPath: outputPath}
+		key := pathKey(outputPath)
+		if index, ok := groupIndex[key]; ok {
+			plan.groups[index].entries = append(plan.groups[index].entries, item)
+		} else {
+			groupIndex[key] = len(plan.groups)
+			plan.groups = append(plan.groups, plannedFileGroup{entries: []plannedFile{item}})
+		}
+		plan.fileCount++
+		plan.totalCompressedSize += file.CompressedSize64
+	}
+	return plan, nil
+}
+
+// pathKey は、展開後に同じファイルへ対応するパスをグループ化するための比較キーを返す。
+// Windowsでは大文字小文字を区別しないため、大文字小文字を同じグループにまとめる。
+func pathKey(path string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(path)
+	}
+	return path
+}
+
+// addDirectory は書き込むディレクトリを重複なく登録する。
+func (p *extractionPlan) addDirectory(directory string, seen map[string]struct{}) {
+	if _, ok := seen[directory]; ok {
+		return
+	}
+	seen[directory] = struct{}{}
+	p.directories = append(p.directories, directory)
+}
+
+// runExtractionPlan は準備済みのディレクトリを作成し、ファイルを並列または順次展開する。
+func runExtractionPlan(plan extractionPlan, options Options, workers int) error {
+	// 展開先または既存の中間ディレクトリがシンボリックリンクでないことを確認してから作成する。
+	// 同じ中間ディレクトリを何度もLstatしないよう、確認済みのパスを記録する。
+	checked := make(map[string]struct{})
+	if err := ensureSafeDirectories(plan.root, plan.directories, checked); err != nil {
+		return err
+	}
+	if len(plan.groups) == 0 {
+		return nil
+	}
+	if workers <= 1 {
+		for _, group := range plan.groups {
+			if err := extractGroup(group, options); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	var (
+		next   atomic.Int64
+		failed atomic.Bool
+		mu     sync.Mutex
+		first  error
+	)
+	worker := func() {
+		for {
+			if failed.Load() {
+				return
+			}
+			index := int(next.Add(1) - 1)
+			if index >= len(plan.groups) {
+				return
+			}
+			if err := extractGroup(plan.groups[index], options); err != nil {
+				failed.Store(true)
+				mu.Lock()
+				if first == nil {
+					first = err
+				}
+				mu.Unlock()
+			}
+		}
+	}
+	var waitGroup sync.WaitGroup
+	waitGroup.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer waitGroup.Done()
+			worker()
+		}()
+	}
+	waitGroup.Wait()
+	if first != nil {
+		return first
+	}
+	return nil
+}
+
+// extractGroup は同じ出力先へのファイルをアーカイブ順に書き込む。
+func extractGroup(group plannedFileGroup, options Options) error {
+	for _, item := range group.entries {
+		if err := extractFile(item.file, item.outputPath); err != nil {
+			return fmt.Errorf("%s: %w", item.file.Name, err)
 		}
 		if options.Verbose {
-			options.Logger.Printf("[FILE] %s", outputPath)
+			options.Logger.Printf("[FILE] %s", item.outputPath)
 		}
 	}
 	return nil
 }
 
-// ensureSafeDirectory は必要なディレクトリを作り、root配下の途中成分にシンボリックリンクがないことを保証する。
-func ensureSafeDirectory(root, directory string) error {
+// ensureSafeDirectories は複数のディレクトリを順に安全に作成する。
+// checked には確認済みのディレクトリを入れ、同じ経路を繰り返しLstatしない。
+func ensureSafeDirectories(root string, directories []string, checked map[string]struct{}) error {
+	for _, directory := range directories {
+		if err := ensureSafeDirectoryCached(root, directory, checked); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureSafeDirectoryCached は、checkedに記録済みの途中経路を再確認せずにディレクトリを検査・作成する。
+func ensureSafeDirectoryCached(root, directory string, checked map[string]struct{}) error {
 	relative, err := filepath.Rel(root, directory)
 	if err != nil {
 		return err
@@ -337,22 +507,8 @@ func ensureSafeDirectory(root, directory string) error {
 	}
 
 	current := root
-	components := []string{}
-	if relative != "." {
-		components = strings.Split(relative, string(os.PathSeparator))
-	}
-	for index := -1; index < len(components); index++ {
-		if index >= 0 {
-			current = filepath.Join(current, components[index])
-		}
-		// Lstatを使うことで、リンク先ではなくリンクそのもののモードを検査する。
+	if _, ok := checked[current]; !ok {
 		info, err := os.Lstat(current)
-		if errors.Is(err, os.ErrNotExist) {
-			if err := os.Mkdir(current, 0o755); err != nil {
-				return err
-			}
-			continue
-		}
 		if err != nil {
 			return err
 		}
@@ -362,8 +518,38 @@ func ensureSafeDirectory(root, directory string) error {
 		if !info.IsDir() {
 			return fmt.Errorf("ディレクトリではないパスが存在します: %s", current)
 		}
+		checked[current] = struct{}{}
+	}
+	if relative == "." {
+		return nil
+	}
+	components := strings.Split(relative, string(os.PathSeparator))
+	for _, component := range components {
+		current = filepath.Join(current, component)
+		if _, ok := checked[current]; ok {
+			continue
+		}
+		// Lstatを使うことで、リンク先ではなくリンクそのもののモードを検査する。
+		info, err := os.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			if err := os.Mkdir(current, 0o755); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		} else if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("シンボリックリンクは許可されません: %s", current)
+		} else if !info.IsDir() {
+			return fmt.Errorf("ディレクトリではないパスが存在します: %s", current)
+		}
+		checked[current] = struct{}{}
 	}
 	return nil
+}
+
+// ensureSafeDirectory は必要なディレクトリを作り、root配下の途中成分にシンボリックリンクがないことを保証する。
+func ensureSafeDirectory(root, directory string) error {
+	return ensureSafeDirectoryCached(root, directory, make(map[string]struct{}))
 }
 
 // extractFile はZIPエントリの内容を全メモリへ読み込まず、出力ファイルへストリームコピーする。
@@ -384,7 +570,10 @@ func extractFile(file *zip.File, outputPath string) error {
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(output, input)
+	// 小さなファイルが大量にある場合に毎回32KiBのバッファを確保しないよう、再利用する。
+	buffer := copyBufferPool.Get().(*[]byte)
+	_, copyErr := io.CopyBuffer(output, input, *buffer)
+	copyBufferPool.Put(buffer)
 	// Closeの失敗も書き込み失敗として扱うため、Copyの後でも必ず検査する。
 	closeErr := output.Close()
 	if copyErr != nil {
@@ -392,6 +581,12 @@ func extractFile(file *zip.File, outputPath string) error {
 	}
 	return closeErr
 }
+
+// copyBuffer は extractFile が使うコピー用バッファの再利用プールである。
+var copyBufferPool = sync.Pool{New: func() any {
+	buffer := make([]byte, 32*1024)
+	return &buffer
+}}
 
 // secureOutputPath は、Zip Slipを防ぐために絶対パスと展開先外へ出る相対パスを拒否する。
 func secureOutputPath(destination, name string) (string, error) {
@@ -422,21 +617,6 @@ func secureOutputPath(destination, name string) (string, error) {
 		return "", fmt.Errorf("展開先フォルダ外への書き込みは許可されません")
 	}
 	return candidate, nil
-}
-
-// countRegularFiles は展開結果の表示用に、ZIP以外の通常ファイル数を数える。
-func countRegularFiles(root string) (int, error) {
-	count := 0
-	err := filepath.WalkDir(root, func(_ string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !entry.IsDir() && !isZIPPath(entry.Name()) {
-			count++
-		}
-		return nil
-	})
-	return count, err
 }
 
 // isZIPPath は拡張子の大文字小文字に関係なく、ZIPファイル名かを判定する。
