@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -87,6 +88,91 @@ func TestProcessFilesExtractsThreeNestedLevels(t *testing.T) {
 		t.Fatalf("batch=%+v, want 3 extracted ZIPs", batch)
 	}
 	assertFileContent(t, filepath.Join(dir, "images", "sub", "inner", "001.jpg"), "pixel")
+}
+
+// 展開先に以前から存在する無関係なZIPは、再帰処理も削除もせず内容を保持することを確認する。
+func TestProcessFilesLeavesUnrelatedExistingZIPUntouched(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "outer.zip")
+	inner := zipBytes(t, []zipEntry{{"inside.txt", []byte("inside")}})
+	writeZIP(t, archive, []zipEntry{{"sub/keep.txt", []byte("ok")}, {"sub.zip", inner}})
+
+	// 展開先に、outer.zip とは無関係な既存ZIPと展開済みフォルダを用意する。
+	unrelated := filepath.Join(dir, "outer", "existing.zip")
+	unrelatedFolder := filepath.Join(dir, "outer", "existing")
+	if err := os.MkdirAll(unrelatedFolder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeZIP(t, unrelated, []zipEntry{{"old.txt", []byte("old")}})
+	if err := os.WriteFile(filepath.Join(unrelatedFolder, "marker.txt"), []byte("untouched"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	options := testOptions()
+	options.DeleteNestedZIPs = true
+	batch := ProcessFiles([]string{archive}, options)
+	if batch.Success != 1 || batch.Failed != 0 || batch.Results[0].ExtractedZIPs != 2 {
+		t.Fatalf("batch=%+v, want root and generated nested ZIP only", batch)
+	}
+	assertExists(t, unrelated)
+	assertFileContent(t, filepath.Join(unrelatedFolder, "marker.txt"), "untouched")
+	if _, err := os.Stat(filepath.Join(dir, "outer", "existing", "old.txt")); !os.IsNotExist(err) {
+		t.Fatalf("unrelated existing ZIP was extracted: %v", err)
+	}
+	assertFileContent(t, filepath.Join(dir, "outer", "sub", "inside.txt"), "inside")
+	if _, err := os.Stat(filepath.Join(dir, "outer", "sub.zip")); !os.IsNotExist(err) {
+		t.Fatalf("generated nested ZIP should be removed: %v", err)
+	}
+}
+
+// 展開先の既存ZIPと同じ名前が今回のZIPにも含まれる場合は、生成・上書きされた内容を再帰処理することを確認する。
+func TestProcessFilesProcessesOverwrittenExistingZIP(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "outer.zip")
+	inner := zipBytes(t, []zipEntry{{"new.txt", []byte("new")}})
+	writeZIP(t, archive, []zipEntry{{"same.zip", inner}})
+
+	existing := filepath.Join(dir, "outer", "same.zip")
+	if err := os.MkdirAll(filepath.Dir(existing), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeZIP(t, existing, []zipEntry{{"old.txt", []byte("old")}})
+
+	batch := ProcessFiles([]string{archive}, testOptions())
+	if batch.Success != 1 || batch.Results[0].ExtractedZIPs != 2 {
+		t.Fatalf("batch=%+v, want overwritten ZIP to be extracted", batch)
+	}
+	assertFileContent(t, filepath.Join(dir, "outer", "same", "new.txt"), "new")
+	if _, err := os.Stat(filepath.Join(dir, "outer", "same", "old.txt")); !os.IsNotExist(err) {
+		t.Fatalf("old extracted file should not exist after overwrite: %v", err)
+	}
+}
+
+// 大文字小文字だけが異なるZIP名や同じ出力先への重複ZIPエントリでも、生成ZIPを重複処理しないことを確認する。
+func TestProcessFilesDeduplicatesGeneratedZIPQueue(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "outer.zip")
+	first := zipBytes(t, []zipEntry{{"first.txt", []byte("first")}})
+	second := zipBytes(t, []zipEntry{{"second.txt", []byte("second")}})
+	writeZIP(t, archive, []zipEntry{
+		{"SUB.ZIP", first},
+		{"sub.zip", second},
+	})
+
+	batch := ProcessFiles([]string{archive}, testOptions())
+	if batch.Success != 1 || batch.Failed != 0 {
+		t.Fatalf("batch=%+v, want success", batch)
+	}
+	// 同じ出力先への重複エントリは最後の内容が残るため、内部ZIPは大文字小文字を
+	// 同一視するWindowsでは1件だけ処理される。
+	wantZIPs := 3
+	if runtime.GOOS == "windows" {
+		wantZIPs = 2
+	}
+	if batch.Results[0].ExtractedZIPs != wantZIPs {
+		t.Fatalf("extracted ZIPs=%d, want %d", batch.Results[0].ExtractedZIPs, wantZIPs)
+	}
+	assertFileContent(t, filepath.Join(dir, "outer", "sub", "second.txt"), "second")
 }
 
 // 複数ZIPは処理しつつ、Explorerから混在して渡るZIP以外の項目を無視できることを確認する。
